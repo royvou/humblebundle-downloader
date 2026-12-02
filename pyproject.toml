@@ -11,7 +11,7 @@ dependencies = [
     "httpx>=0.28.1",
     "python-dotenv>=1.1.0",
     "rich>=15.0.0",
-    "typer>=0.25.1",
+    "typer>=0.26.7",
 ]
 
 [project.scripts]
@@ -20,7 +20,7 @@ humblebundle-downloader = "humblebundle_downloader.cli:main"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.3.5",
+    "pytest>=9.1.0",
     "ruff>=0.15.17",
 ]
 
@@ -39,5 +39,5 @@ select = [
 "src/humblebundle_downloader/cli.py" = ["B008"]
 
 [build-system]
-requires = ["uv_build>=0.11.8,<0.12.0"]
+requires = ["uv_build>=0.11.21,<0.12.0"]
 build-backend = "uv_build"
