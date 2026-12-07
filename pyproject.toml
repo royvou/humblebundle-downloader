@@ -20,7 +20,7 @@ humblebundle-downloader = "humblebundle_downloader.cli:main"
 
 [dependency-groups]
 dev = [
-    "pytest>=9.1.0",
+    "pytest>=9.2.0",
     "ruff>=0.15.17",
 ]
 
