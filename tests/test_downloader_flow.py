@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -240,3 +242,50 @@ def test_verify_requeues_missing_and_corrupt_files(harness: Harness) -> None:
         "Local file is missing.",
     )
     assert harness.stored("filtered.epub").last_error is None
+
+
+def test_verify_keeps_results_when_interrupted(harness: Harness, monkeypatch) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "b.pdf": CONTENT_MD5})
+    harness.write("a.pdf", CONTENT)
+    harness.write("b.pdf", CONTENT)
+
+    def interrupt_on_b(path: Path) -> str:
+        if path.name == "b.pdf":
+            raise KeyboardInterrupt
+        return CONTENT_MD5
+
+    monkeypatch.setattr(downloader, "md5_for_file", interrupt_on_b)
+
+    with pytest.raises(KeyboardInterrupt):
+        harness.verify()
+
+    assert harness.stored("a.pdf").status == "complete"
+    assert harness.stored("b.pdf").status == "pending"
+
+
+def test_download_concurrency_limits_hashing_of_existing_files(
+    harness: Harness, monkeypatch
+) -> None:
+    names = [f"{number}.pdf" for number in range(8)]
+    harness.sync(dict.fromkeys(names, CONTENT_MD5))
+    for name in names:
+        harness.write(name, CONTENT)
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def slow_md5(_: Path) -> str:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return CONTENT_MD5
+
+    monkeypatch.setattr(downloader, "md5_for_file", slow_md5)
+
+    assert harness.download(concurrency=2) == (8, 0)
+    assert peak <= 2

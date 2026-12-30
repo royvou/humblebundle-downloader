@@ -302,3 +302,17 @@ def test_status_lists_at_most_ten_recent_failures(tmp_path: Path, monkeypatch) -
     assert result.exit_code == 0
     assert "f09.pdf" in result.output
     assert "f10.pdf" not in result.output
+
+
+def test_sync_discovery_requests_order_list_once(tmp_path: Path, monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/user/order":
+            return httpx.Response(200, json=[{"gamekey": "ABC123"}])
+        return httpx.Response(200, json={"product": {"human_name": "Bundle"}})
+
+    requests = _use_fake_server(monkeypatch, tmp_path, handler)
+
+    result = CliRunner().invoke(app, ["sync"])
+
+    assert result.exit_code == 0
+    assert requests == ["/api/v1/user/order", "/api/v1/order/ABC123"]

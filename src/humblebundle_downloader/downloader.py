@@ -21,14 +21,27 @@ from .state import PathMigration, StateStore, StoredFile
 
 
 def md5_for_file(path: Path) -> str:
-    digest = hashlib.md5()
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "md5").hexdigest()
+
+
+def _list_matching_files(
+    store: StateStore,
+    *,
+    formats: tuple[str, ...],
+    platforms: tuple[str, ...],
+    statuses: tuple[str, ...] | None = None,
+) -> list[StoredFile]:
+    return [
+        file
+        for file in store.list_files(statuses=statuses)
+        if matches_filters(
+            filename=file.filename,
+            platform=file.platform,
+            formats=formats,
+            platforms=platforms,
+        )
+    ]
 
 
 async def sync_orders(
@@ -138,17 +151,9 @@ async def download_pending(
     output_dir.mkdir(parents=True, exist_ok=True)
     store.reset_incomplete_downloads()
 
-    candidates = [
-        file
-        for file in store.list_files(statuses=("pending",))
-        if matches_filters(
-            filename=file.filename,
-            platform=file.platform,
-            formats=formats,
-            platforms=platforms,
-        )
-    ]
-
+    candidates = _list_matching_files(
+        store, formats=formats, platforms=platforms, statuses=("pending",)
+    )
     if not candidates:
         return 0, 0
 
@@ -173,51 +178,45 @@ async def download_pending(
     with progress:
         task_id = progress.add_task("Overall", total=len(candidates))
 
-        async def download_one(file: StoredFile) -> None:
-            nonlocal completed, failed
+        async def fetch(file: StoredFile) -> str | None:
+            """Make sure the file exists locally; return an error message if not."""
             remote_file = remote_by_source.get(file.source_id)
             if remote_file is None:
-                store.mark_failed(
-                    file.id, "File is no longer present in the synced order metadata."
-                )
-                failed += 1
-                progress.advance(task_id)
-                return
+                return "File is no longer present in the synced order metadata."
 
             destination = output_dir / file.relative_path
             destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists() and (
+                not file.md5
+                or await asyncio.to_thread(md5_for_file, destination) == file.md5
+            ):
+                return None
 
-            if destination.exists():
-                if file.md5:
-                    if await asyncio.to_thread(md5_for_file, destination) == file.md5:
-                        store.mark_complete(file.id)
-                        completed += 1
-                        progress.advance(task_id)
-                        return
-                else:
-                    store.mark_complete(file.id)
-                    completed += 1
-                    progress.advance(task_id)
-                    return
+            store.mark_downloading(file.id)
+            file_task_id = progress.add_task(file.filename, total=None)
+            try:
+                await _download_to_path(
+                    client, remote_file, destination, progress, file_task_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                return str(exc)
+            finally:
+                progress.update(file_task_id, visible=False)
+            return None
 
+        async def process(file: StoredFile) -> None:
+            nonlocal completed, failed
             async with semaphore:
-                store.mark_downloading(file.id)
-                file_task_id = progress.add_task(file.filename, total=None)
-                try:
-                    await _download_to_path(
-                        client, remote_file, destination, progress, file_task_id
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    store.mark_failed(file.id, str(exc))
-                    failed += 1
-                else:
-                    store.mark_complete(file.id)
-                    completed += 1
-                finally:
-                    progress.update(file_task_id, visible=False)
-                    progress.advance(task_id)
+                error = await fetch(file)
+            if error is None:
+                store.mark_complete(file.id)
+                completed += 1
+            else:
+                store.mark_failed(file.id, error)
+                failed += 1
+            progress.advance(task_id)
 
-        await asyncio.gather(*(download_one(file) for file in candidates))
+        await asyncio.gather(*(process(file) for file in candidates))
 
     return completed, failed
 
@@ -230,12 +229,10 @@ async def _download_to_path(
     task_id: int,
 ) -> None:
     part_path = destination.with_name(f"{destination.name}.part")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if part_path.exists():
-        part_path.unlink()
+    part_path.unlink(missing_ok=True)
 
     async def attempt() -> None:
-        async with client._client.stream("GET", remote_file.url) as response:  # noqa: SLF001
+        async with client.stream(remote_file.url) as response:
             if response.status_code != 200:
                 raise RuntimeError(
                     f"Download failed with status {response.status_code}."
@@ -265,8 +262,7 @@ async def _download_to_path(
             return
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            if part_path.exists():
-                part_path.unlink()
+            part_path.unlink(missing_ok=True)
     raise RuntimeError(str(last_error))
 
 
@@ -277,31 +273,23 @@ def verify_files(
     formats: tuple[str, ...],
     platforms: tuple[str, ...],
 ) -> tuple[int, int]:
-    checked = 0
+    files = _list_matching_files(store, formats=formats, platforms=platforms)
+    valid_ids: list[int] = []
     repaired = 0
-    for file in store.list_files():
-        if not matches_filters(
-            filename=file.filename,
-            platform=file.platform,
-            formats=formats,
-            platforms=platforms,
-        ):
-            continue
-
-        checked += 1
-        destination = output_dir / file.relative_path
-        if not destination.exists():
-            store.mark_pending(file.id, "Local file is missing.")
-            repaired += 1
-            continue
-
-        if file.md5:
-            digest = md5_for_file(destination)
-            if digest != file.md5:
+    try:
+        for file in files:
+            destination = output_dir / file.relative_path
+            if not destination.exists():
+                store.mark_pending(file.id, "Local file is missing.")
+                repaired += 1
+            elif file.md5 and md5_for_file(destination) != file.md5:
                 store.mark_pending(file.id, "Local file failed MD5 verification.")
                 repaired += 1
-                continue
+            else:
+                valid_ids.append(file.id)
+    finally:
+        # One commit per valid file can take longer than hashing it, so commit them
+        # together, including when the run is interrupted.
+        store.mark_complete(*valid_ids)
 
-        store.mark_complete(file.id)
-
-    return checked, repaired
+    return len(files), repaired

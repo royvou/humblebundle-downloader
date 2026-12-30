@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AbstractAsyncContextManager
 
 import httpx
 
@@ -15,6 +16,13 @@ class AuthError(HumbleApiError):
 
 class OrderKeyError(HumbleApiError):
     """Raised when an order key is missing or invalid."""
+
+
+def _raise_for_status(response: httpx.Response, action: str) -> None:
+    if response.status_code == 401:
+        raise AuthError("HB_SESSION is invalid or expired.")
+    if response.status_code >= 400:
+        raise HumbleApiError(f"Failed to {action} ({response.status_code}).")
 
 
 def _extract_gamekeys(payload: object) -> list[str]:
@@ -56,40 +64,25 @@ class HumbleApiClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def test_auth(self) -> None:
-        response = await self._client.get("/api/v1/user/order")
-        if response.status_code == 401:
-            raise AuthError("HB_SESSION is invalid or expired.")
-        if response.status_code >= 400:
-            raise HumbleApiError(
-                f"Failed to validate HB_SESSION ({response.status_code})."
-            )
+    def stream(self, url: str) -> AbstractAsyncContextManager[httpx.Response]:
+        return self._client.stream("GET", url)
 
-        _extract_gamekeys(response.json())
+    async def test_auth(self) -> None:
+        await self.discover_order_keys()
 
     async def discover_order_keys(self) -> list[str]:
+        """Return the account's order keys, validating HB_SESSION along the way."""
         response = await self._client.get("/api/v1/user/order")
-        if response.status_code == 401:
-            raise AuthError("HB_SESSION is invalid or expired.")
-        if response.status_code >= 400:
-            raise HumbleApiError(
-                f"Failed to discover account orders ({response.status_code})."
-            )
+        _raise_for_status(response, "validate HB_SESSION")
         return _extract_gamekeys(response.json())
 
     async def fetch_order(self, order_key: str) -> dict[str, object]:
         response = await self._client.get(
             f"/api/v1/order/{order_key}", params={"all_tpkds": "true"}
         )
-
-        if response.status_code == 401:
-            raise AuthError("HB_SESSION is invalid or expired.")
         if response.status_code == 404:
             raise OrderKeyError(f"Order key '{order_key}' was not found.")
-        if response.status_code >= 400:
-            raise HumbleApiError(
-                f"Failed to fetch order '{order_key}' ({response.status_code})."
-            )
+        _raise_for_status(response, f"fetch order '{order_key}'")
 
         payload = response.json()
         if isinstance(payload, dict) and payload.get("_errors"):
