@@ -107,13 +107,18 @@ def _run_with(handler, use) -> object:
     return asyncio.run(run())
 
 
-def test_session_cookie_is_only_sent_to_humblebundle() -> None:
+def test_session_cookie_is_only_sent_to_api_host_over_https() -> None:
     cookies: dict[str, str | None] = {}
+    redirects = {
+        "https://dl.humblebundle.com/file.pdf": "https://cdn.example.test/file.pdf",
+        "https://cdn.example.test/file.pdf": "http://www.humblebundle.com/file.pdf",
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
-        cookies[request.url.host] = request.headers.get("cookie")
-        if request.url.host == "dl.humblebundle.com":
-            return httpx.Response(302, headers={"location": "https://cdn.example.test"})
+        url = str(request.url)
+        cookies[url] = request.headers.get("cookie")
+        if url in redirects:
+            return httpx.Response(302, headers={"location": redirects[url]})
         return httpx.Response(200, json=[])
 
     async def use(client: HumbleApiClient) -> None:
@@ -124,9 +129,10 @@ def test_session_cookie_is_only_sent_to_humblebundle() -> None:
     _run_with(handler, use)
 
     assert cookies == {
-        "www.humblebundle.com": "_simpleauth_sess=SECRET",
-        "dl.humblebundle.com": "_simpleauth_sess=SECRET",
-        "cdn.example.test": None,
+        "https://www.humblebundle.com/api/v1/user/order": "_simpleauth_sess=SECRET",
+        "https://dl.humblebundle.com/file.pdf": None,
+        "https://cdn.example.test/file.pdf": None,
+        "http://www.humblebundle.com/file.pdf": None,
     }
 
 
@@ -146,7 +152,7 @@ def test_network_errors_become_api_errors(error: Exception, reason: str) -> None
     assert str(excinfo.value) == f"Failed to validate HB_SESSION: {reason}"
 
     _, errors = _run_with(handler, lambda client: client.fetch_orders(["K"]))
-    assert errors == {"K": f"Failed to fetch order 'K': {reason}"}
+    assert str(errors["K"]) == f"Failed to fetch order 'K': {reason}"
 
 
 def test_non_json_response_becomes_api_error() -> None:
@@ -155,3 +161,9 @@ def test_non_json_response_becomes_api_error() -> None:
             lambda _: httpx.Response(200, text="<html>"),
             lambda client: client.test_auth(),
         )
+
+
+@pytest.mark.parametrize("payload", [[], "text", 1])
+def test_fetch_order_rejects_unexpected_shape(payload: object) -> None:
+    with pytest.raises(HumbleApiError, match="unexpected response"):
+        _call(200, payload, "fetch_order", "K")

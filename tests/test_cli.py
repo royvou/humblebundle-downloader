@@ -14,6 +14,12 @@ from humblebundle_downloader.models import RemoteFile
 from humblebundle_downloader.state import StateStore
 
 
+@pytest.fixture(autouse=True)
+def no_local_filters(monkeypatch) -> None:
+    monkeypatch.setenv("HB_FORMATS", "")
+    monkeypatch.setenv("HB_PLATFORMS", "")
+
+
 def test_sync_requires_keys(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HB_SESSION", "session")
     monkeypatch.setenv("HB_DB_PATH", str(tmp_path / "hb.sqlite3"))
@@ -338,3 +344,25 @@ def test_download_reports_skipped_orders(tmp_path: Path, monkeypatch) -> None:
     assert "Completed 3 download(s)." in result.output
     assert "Skipped 1 order(s)" in result.output
     assert "KEY: not found" in result.output
+
+
+@pytest.mark.parametrize("failure", ["timeout", "html", "null"])
+def test_sync_fails_when_an_order_has_no_usable_response(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/user/order":
+            return httpx.Response(200, json=[{"gamekey": "GOOD"}, {"gamekey": "BAD"}])
+        if request.url.path.endswith("GOOD"):
+            return httpx.Response(200, json={"product": {"human_name": "Bundle"}})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("")
+        return httpx.Response(200, text="<html>" if failure == "html" else "null")
+
+    _use_fake_server(monkeypatch, tmp_path, handler)
+
+    result = CliRunner().invoke(app, ["sync"])
+
+    assert result.exit_code == 1
+    assert "Failed to fetch order 'BAD'" in result.output
+    assert "Synced" not in result.output

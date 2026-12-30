@@ -243,7 +243,7 @@ def verify(
         1,
         "--concurrency",
         min=1,
-        help="Files to check at the same time. Higher is faster on SSDs, "
+        help="Files to check at the same time. Higher can be faster on SSDs, "
         "but can be slower on hard drives and network storage.",
     ),
 ) -> None:

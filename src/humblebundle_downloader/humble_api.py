@@ -14,6 +14,10 @@ class HumbleApiError(RuntimeError):
         self.status_code = status_code
 
 
+class NoUsableResponseError(HumbleApiError):
+    """Raised when a request fails in transit or returns something unreadable."""
+
+
 class AuthError(HumbleApiError):
     """Raised when the configured session is invalid."""
 
@@ -40,9 +44,12 @@ class HumbleApiClient:
     def __init__(
         self, session: str, *, transport: httpx.AsyncBaseTransport | None = None
     ) -> None:
-        # Order files live on other hosts, which must not receive the session.
+        # Order files live on other hosts, which must not receive the session. It must
+        # not leak over plain HTTP either, which httpx.Cookies.set can't express.
         cookies = httpx.Cookies()
-        cookies.set("_simpleauth_sess", session, domain=".humblebundle.com")
+        cookies.set("_simpleauth_sess", session, domain="www.humblebundle.com")
+        for cookie in cookies.jar:
+            cookie.secure = True
         self._client = httpx.AsyncClient(
             base_url="https://www.humblebundle.com",
             cookies=cookies,
@@ -75,7 +82,7 @@ class HumbleApiClient:
         except httpx.RequestError as exc:
             # Timeouts usually carry no message, so fall back to the error type.
             reason = str(exc) or type(exc).__name__
-            raise HumbleApiError(f"Failed to {action}: {reason}") from exc
+            raise NoUsableResponseError(f"Failed to {action}: {reason}") from exc
 
         if response.status_code == 401:
             raise AuthError("HB_SESSION is invalid or expired.")
@@ -87,7 +94,7 @@ class HumbleApiClient:
         try:
             return response.json()
         except ValueError as exc:
-            raise HumbleApiError(
+            raise NoUsableResponseError(
                 f"Failed to {action}: the response is not valid JSON."
             ) from exc
 
@@ -113,23 +120,27 @@ class HumbleApiClient:
                 raise OrderKeyError(f"Order key '{order_key}' was not found.") from exc
             raise
 
-        if isinstance(payload, dict) and payload.get("_errors"):
+        if not isinstance(payload, dict):
+            raise NoUsableResponseError(
+                f"Failed to fetch order '{order_key}': unexpected response."
+            )
+        if payload.get("_errors"):
             raise HumbleApiError(f"Humble API returned an error for '{order_key}'.")
         return payload
 
     async def fetch_orders(
         self, order_keys: list[str], *, concurrency: int = 2
-    ) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
+    ) -> tuple[dict[str, dict[str, object]], dict[str, HumbleApiError]]:
         semaphore = asyncio.Semaphore(concurrency)
         results: dict[str, dict[str, object]] = {}
-        errors: dict[str, str] = {}
+        errors: dict[str, HumbleApiError] = {}
 
         async def fetch_one(order_key: str) -> None:
             async with semaphore:
                 try:
                     results[order_key] = await self.fetch_order(order_key)
                 except HumbleApiError as exc:
-                    errors[order_key] = str(exc)
+                    errors[order_key] = exc
 
         await asyncio.gather(*(fetch_one(order_key) for order_key in order_keys))
         return results, errors

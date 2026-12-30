@@ -244,13 +244,23 @@ class StateStore:
             (file_id,),
         )
 
-    def mark_complete(self, *file_ids: int) -> None:
-        """Mark files complete in a single transaction."""
+    def mark_complete(self, file_id: int) -> None:
+        self._write(
+            "UPDATE files SET status = 'complete', last_error = NULL, "
+            "completed_at = ? WHERE id = ?",
+            (_utc_now(), file_id),
+        )
+
+    def mark_verified(self, files: list[StoredFile]) -> None:
+        """Mark files complete in one transaction.
+
+        Files whose checksum or path was changed by a sync in the meantime are skipped.
+        """
         completed_at = _utc_now()
         self._connection.executemany(
             "UPDATE files SET status = 'complete', last_error = NULL, "
-            "completed_at = ? WHERE id = ?",
-            [(completed_at, file_id) for file_id in file_ids],
+            "completed_at = ? WHERE id = ? AND md5 IS ? AND relative_path = ?",
+            [(completed_at, file.id, file.md5, file.relative_path) for file in files],
         )
         self._connection.commit()
 

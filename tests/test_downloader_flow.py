@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import signal
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -54,12 +56,13 @@ class Harness:
         self.cdn_requests: list[str] = []
         self.cdn_responses: list[httpx.Response] = []
         self.broken_orders: set[str] = set()
+        self.broken_response = httpx.Response(404)
         self.order_errors: dict[str, str] = {}
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "www.humblebundle.com":
             if request.url.path.rsplit("/", 1)[1] in self.broken_orders:
-                return httpx.Response(404)
+                return self.broken_response
             return httpx.Response(200, json=self.payload)
         self.cdn_requests.append(request.url.path)
         if self.cdn_responses:
@@ -201,6 +204,7 @@ def test_download_recovers_after_transient_failure(harness: Harness) -> None:
     ("response", "message"),
     [
         ({"status_code": 503}, "Download failed with status 503."),
+        ({"status_code": 408}, "Download failed with status 408."),
         ({"status_code": 429}, "Download failed with status 429."),
         (
             {"status_code": 200, "content": b"bad"},
@@ -322,14 +326,17 @@ def test_download_does_not_retry_permanent_errors(
     )
 
 
-def test_download_continues_past_unreadable_existing_file(harness: Harness) -> None:
-    harness.sync({"a.pdf": CONTENT_MD5, "b.pdf": CONTENT_MD5})
+@pytest.mark.parametrize("md5", [CONTENT_MD5, None])
+def test_download_continues_past_unreadable_existing_file(
+    harness: Harness, md5: str | None
+) -> None:
+    harness.sync({"a.pdf": md5, "b.pdf": CONTENT_MD5})
     harness.path("a.pdf").mkdir(parents=True)
 
     assert harness.download() == (1, 1)
 
     assert harness.stored("a.pdf").status == "failed"
-    assert "Is a directory" in harness.stored("a.pdf").last_error
+    assert harness.stored("a.pdf").last_error
     assert harness.stored("b.pdf").status == "complete"
 
 
@@ -347,7 +354,19 @@ def test_download_records_error_type_when_message_is_empty(
     assert harness.stored("a.pdf").last_error == "ReadTimeout"
 
 
-def test_download_skips_only_orders_that_cannot_be_fetched(harness: Harness) -> None:
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (httpx.Response(404), "Order key 'BROKEN' was not found."),
+        (
+            httpx.Response(200, text="null"),
+            "Failed to fetch order 'BROKEN': unexpected response.",
+        ),
+    ],
+)
+def test_download_skips_only_orders_that_cannot_be_fetched(
+    harness: Harness, response: httpx.Response, message: str
+) -> None:
     harness.sync({"a.pdf": CONTENT_MD5})
     harness.store.upsert_order_files(
         "BROKEN",
@@ -369,9 +388,119 @@ def test_download_skips_only_orders_that_cannot_be_fetched(harness: Harness) -> 
         ],
     )
     harness.broken_orders = {"BROKEN"}
+    harness.broken_response = response
 
     assert harness.download() == (1, 0)
 
-    assert harness.order_errors == {"BROKEN": "Order key 'BROKEN' was not found."}
+    assert harness.order_errors == {"BROKEN": message}
     assert harness.stored("a.pdf").status == "complete"
     assert harness.stored("b.pdf").status == "pending"
+
+
+def test_verify_does_not_overwrite_newer_sync(harness: Harness, monkeypatch) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "b.pdf": CONTENT_MD5})
+    harness.write("a.pdf", CONTENT)
+    harness.write("b.pdf", CONTENT)
+
+    def sync_while_hashing_b(path: Path) -> str:
+        if path.name == "b.pdf":
+            harness.sync({"a.pdf": "newer", "b.pdf": CONTENT_MD5})
+        return CONTENT_MD5
+
+    monkeypatch.setattr(downloader, "md5_for_file", sync_while_hashing_b)
+
+    assert harness.verify() == (2, 0)
+
+    assert harness.stored("a.pdf").status == "pending"
+    assert harness.stored("b.pdf").status == "complete"
+
+
+def test_verify_concurrency_hashes_files_in_parallel(
+    harness: Harness, monkeypatch
+) -> None:
+    names = [f"{number}.pdf" for number in range(6)]
+    harness.sync(dict.fromkeys(names, CONTENT_MD5))
+    for name in names:
+        harness.write(name, CONTENT)
+
+    # Every hash waits for a second one, so this only passes with real overlap.
+    pair = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def paired_md5(_: Path) -> str:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        pair.wait()
+        with lock:
+            active -= 1
+        return CONTENT_MD5
+
+    monkeypatch.setattr(downloader, "md5_for_file", paired_md5)
+
+    assert harness.verify(concurrency=2) == (6, 0)
+    assert peak == 2
+
+
+def test_parallel_verify_keeps_finished_results_on_ctrl_c(
+    harness: Harness, monkeypatch
+) -> None:
+    harness.sync(dict.fromkeys(["a.pdf", "b.pdf", "c.pdf"], CONTENT_MD5))
+    for name in ("a.pdf", "b.pdf", "c.pdf"):
+        harness.write(name, CONTENT)
+    main_thread = threading.main_thread().ident
+    assert main_thread is not None
+
+    def md5(path: Path) -> str:
+        if path.name == "a.pdf":
+            time.sleep(0.3)
+        if path.name == "c.pdf":
+            # b.pdf is done, but the first file is still being hashed.
+            signal.pthread_kill(main_thread, signal.SIGINT)
+        return CONTENT_MD5
+
+    monkeypatch.setattr(downloader, "md5_for_file", md5)
+
+    # SIGINT is ignored when the tests run as a background job.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            harness.verify(concurrency=2)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+    assert harness.store.status_counts() == {"complete": 3}
+
+
+def test_parallel_verify_stops_hashing_when_the_database_fails(
+    harness: Harness, monkeypatch
+) -> None:
+    names = [f"{number:02}.pdf" for number in range(25)]
+    harness.sync(dict.fromkeys(names, CONTENT_MD5))
+    for name in names[1:]:
+        harness.write(name, CONTENT)
+    failed = threading.Event()
+    hashed: list[str] = []
+
+    def md5(path: Path) -> str:
+        hashed.append(path.name)
+        assert failed.wait(5)
+        return CONTENT_MD5
+
+    def fail(*_: object) -> None:
+        failed.set()
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(downloader, "md5_for_file", md5)
+    monkeypatch.setattr(harness.store, "mark_pending", fail)
+    monkeypatch.setattr(harness.store, "mark_verified", fail)
+    before = threading.active_count()
+
+    with pytest.raises(sqlite3.OperationalError):
+        harness.verify(concurrency=2)
+
+    assert threading.active_count() == before
+    assert len(hashed) < 24

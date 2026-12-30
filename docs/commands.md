@@ -108,7 +108,7 @@ Check local files and queue missing or invalid matches for redownload:
 uv run hb verify
 ```
 
-Files are checked one at a time. On an SSD, checking several at once is faster; on hard drives and network storage it can be slower:
+Files are checked one at a time. On an SSD, checking several at once can be faster; on hard drives and network storage it can be slower:
 
 ```bash
 uv run hb verify --concurrency 6

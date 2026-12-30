@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from rich.progress import (
@@ -16,7 +16,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from .humble_api import HumbleApiClient
+from .humble_api import HumbleApiClient, NoUsableResponseError
 from .models import RemoteFile, matches_filters, parse_order_payload
 from .state import PathMigration, StateStore, StoredFile
 
@@ -57,6 +57,9 @@ async def sync_orders(
     output_dir: Path,
 ) -> tuple[int, int, int, int, dict[str, str]]:
     payloads, errors = await client.fetch_orders(order_keys, concurrency=2)
+    for error in errors.values():
+        if isinstance(error, NoUsableResponseError):
+            raise error
     inserted = 0
     updated = 0
     migrated = 0
@@ -75,7 +78,8 @@ async def sync_orders(
         )
         migrated += order_migrated
         skipped += order_skipped
-    return inserted, updated, migrated, skipped, errors
+    messages = {order_key: str(error) for order_key, error in errors.items()}
+    return inserted, updated, migrated, skipped, messages
 
 
 def apply_path_migrations(
@@ -132,9 +136,7 @@ async def _refresh_remote_files(
     """Return remote files by source ID, plus errors for orders that failed."""
     payloads, errors = await client.fetch_orders(order_keys, concurrency=2)
     if errors and not payloads:
-        sample = "; ".join(
-            f"{key}: {message}" for key, message in sorted(errors.items())
-        )
+        sample = "; ".join(f"{key}: {errors[key]}" for key in sorted(errors))
         raise RuntimeError(sample)
 
     remote_by_source: dict[str, RemoteFile] = {}
@@ -142,7 +144,8 @@ async def _refresh_remote_files(
         _, remote_files = parse_order_payload(order_key, payload)
         for remote_file in remote_files:
             remote_by_source[remote_file.source_id] = remote_file
-    return remote_by_source, errors
+    messages = {order_key: str(error) for order_key, error in errors.items()}
+    return remote_by_source, messages
 
 
 async def download_pending(
@@ -196,11 +199,13 @@ async def download_pending(
 
             destination = output_dir / file.relative_path
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists() and (
-                not file.md5
-                or await asyncio.to_thread(md5_for_file, destination) == file.md5
-            ):
-                return
+            if destination.exists():
+                if not file.md5:
+                    # Nothing to compare, but it must at least be a readable file.
+                    destination.open("rb").close()
+                    return
+                if await asyncio.to_thread(md5_for_file, destination) == file.md5:
+                    return
 
             store.mark_downloading(file.id)
             file_task_id = progress.add_task(file.filename, total=None)
@@ -262,20 +267,16 @@ async def _download_to_path(
                 raise RuntimeError("Downloaded file failed MD5 verification.")
         part_path.replace(destination)
 
-    last_error: Exception | None = None
-    for delay in (0, 1, 2):
-        if delay:
-            await asyncio.sleep(delay)
+    for retry_delay in (1, 2, None):
         try:
             progress.update(task_id, completed=0)
             await attempt()
             return
         except Exception as exc:  # noqa: BLE001
-            last_error = exc
             part_path.unlink(missing_ok=True)
-            if isinstance(exc, PermanentDownloadError):
-                break
-    raise RuntimeError(str(last_error) or type(last_error).__name__)
+            if retry_delay is None or isinstance(exc, PermanentDownloadError):
+                raise
+        await asyncio.sleep(retry_delay)
 
 
 def verify_files(
@@ -287,31 +288,36 @@ def verify_files(
     concurrency: int = 1,
 ) -> tuple[int, int]:
     files = _list_matching_files(store, formats=formats, platforms=platforms)
-    valid_ids: list[int] = []
+    valid_files: list[StoredFile] = []
     repaired = 0
 
-    def find_problem(file: StoredFile) -> str | None:
+    def check(file: StoredFile) -> tuple[StoredFile, str | None]:
         path = output_dir / file.relative_path
         if not path.exists():
-            return "Local file is missing."
+            return file, "Local file is missing."
         if file.md5 and md5_for_file(path) != file.md5:
-            return "Local file failed MD5 verification."
-        return None
+            return file, "Local file failed MD5 verification."
+        valid_files.append(file)
+        return file, None
 
     executor = ThreadPoolExecutor(concurrency) if concurrency > 1 else None
     try:
-        problems = (executor.map if executor else map)(find_problem, files)
-        for file, problem in zip(files, problems, strict=True):
-            if problem:
-                store.mark_pending(file.id, problem)
-                repaired += 1
+        try:
+            if executor:
+                futures = [executor.submit(check, file) for file in files]
+                results = (future.result() for future in as_completed(futures))
             else:
-                valid_ids.append(file.id)
+                results = map(check, files)
+            for file, problem in results:
+                if problem:
+                    store.mark_pending(file.id, problem)
+                    repaired += 1
+        finally:
+            if executor:
+                executor.shutdown(cancel_futures=True)
     finally:
         # One commit per valid file can take longer than hashing it, so commit them
         # together, including when the run is interrupted.
-        store.mark_complete(*valid_ids)
-        if executor:
-            executor.shutdown(cancel_futures=True)
+        store.mark_verified(valid_files)
 
     return len(files), repaired
