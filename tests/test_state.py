@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 from humblebundle_downloader.models import RemoteFile
@@ -110,3 +112,78 @@ def test_reset_incomplete_downloads_returns_to_pending(tmp_path: Path) -> None:
     assert refreshed.last_error == "Download interrupted before completion."
 
     store.close()
+
+
+def _remote_file(name: str) -> RemoteFile:
+    return RemoteFile(
+        order_key="KEY123",
+        bundle_name="Bundle",
+        item_machine_name="machine",
+        item_name="Item",
+        platform="ebook",
+        label="pdf",
+        filename=name,
+        md5="abc",
+        url=f"https://example.test/{name}",
+        source_id=f"KEY123|machine|ebook|pdf|{name}",
+        relative_path=f"Bundle/Item/{name}",
+    )
+
+
+def _raw_row(tmp_path: Path) -> tuple[str, str | None, str | None]:
+    connection = sqlite3.connect(tmp_path / "hb.sqlite3")
+    try:
+        return connection.execute(
+            "SELECT status, last_error, completed_at FROM files"
+        ).fetchone()
+    finally:
+        connection.close()
+
+
+def test_upsert_resets_status_only_when_metadata_changed(tmp_path: Path) -> None:
+    remote_file = _remote_file("a.pdf")
+    with StateStore(tmp_path / "hb.sqlite3") as store:
+        store.upsert_order_files("KEY123", "Bundle", [remote_file])
+        file_id = store.list_files()[0].id
+
+        store.mark_complete(file_id)
+        completed = _raw_row(tmp_path)
+        assert completed[0] == "complete" and completed[2] is not None
+        store.upsert_order_files("KEY123", "Bundle", [remote_file])
+        assert _raw_row(tmp_path) == completed
+
+        store.upsert_order_files("KEY123", "Bundle", [replace(remote_file, md5="new")])
+        assert _raw_row(tmp_path) == ("pending", None, None)
+
+        store.mark_failed(file_id, "boom")
+        store.upsert_order_files("KEY123", "Bundle", [replace(remote_file, md5="new")])
+        assert _raw_row(tmp_path) == ("failed", "boom", None)
+
+
+def test_upsert_with_no_files_clears_only_that_order(tmp_path: Path) -> None:
+    with StateStore(tmp_path / "hb.sqlite3") as store:
+        store.upsert_order_files("KEY123", "Bundle", [_remote_file("a.pdf")])
+        store.upsert_order_files(
+            "OTHER",
+            "Bundle",
+            [replace(_remote_file("b.pdf"), order_key="OTHER", source_id="OTHER|b")],
+        )
+
+        store.upsert_order_files("KEY123", "Bundle", [])
+
+        assert [file.filename for file in store.list_files()] == ["b.pdf"]
+
+
+def test_retry_failed_requeues_only_failed_files(tmp_path: Path) -> None:
+    with StateStore(tmp_path / "hb.sqlite3") as store:
+        store.upsert_order_files(
+            "KEY123", "Bundle", [_remote_file("a.pdf"), _remote_file("b.pdf")]
+        )
+        failed, done = store.list_files()
+        store.mark_failed(failed.id, "boom")
+        store.mark_complete(done.id)
+
+        assert store.retry_failed() == 1
+
+        assert store.status_counts() == {"pending": 1, "complete": 1}
+        assert store.list_files()[0].last_error is None

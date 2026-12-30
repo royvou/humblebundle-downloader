@@ -97,7 +97,8 @@ Important behavior:
 
 - the command resets interrupted `downloading` records back to `pending` before starting
 - existing local files are reused when they already match the expected MD5
-- each file is retried automatically before the CLI marks it as failed
+- each transfer is retried automatically before the CLI marks the file as failed, except for permanent errors such as a 404
+- if an order cannot be fetched, its files stay pending and the other orders are still downloaded; the command only exits with an error when no order can be fetched
 
 ## `hb verify`
 
@@ -105,6 +106,12 @@ Check local files and queue missing or invalid matches for redownload:
 
 ```bash
 uv run hb verify
+```
+
+Files are checked one at a time. On an SSD, checking several at once can be faster; on hard drives and network storage it can be slower:
+
+```bash
+uv run hb verify --concurrency 6
 ```
 
 This is the normal recovery flow after moving files, partial cleanup, or suspected corruption:

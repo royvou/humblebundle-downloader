@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,6 +27,9 @@ class StoredFile:
     relative_path: str
     status: str
     last_error: str | None
+
+
+_STORED_FILE_COLUMNS = ", ".join(field.name for field in fields(StoredFile))
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,17 +151,6 @@ class StateStore:
                 or row["relative_path"] != remote_file.relative_path
                 or row["filename"] != remote_file.filename
             )
-            path_changed = row["relative_path"] != remote_file.relative_path
-            next_status = "pending" if metadata_changed else row["status"]
-            next_completed_at = (
-                None
-                if metadata_changed
-                else cursor.execute(
-                    "SELECT completed_at FROM files WHERE id = ?",
-                    (row["id"],),
-                ).fetchone()[0]
-            )
-
             cursor.execute(
                 """
                 UPDATE files
@@ -171,10 +163,10 @@ class StateStore:
                     filename = ?,
                     md5 = ?,
                     relative_path = ?,
-                    status = ?,
+                    status = CASE WHEN ? THEN 'pending' ELSE status END,
                     last_error = CASE WHEN ? THEN NULL ELSE last_error END,
-                    synced_at = ?,
-                    completed_at = ?
+                    completed_at = CASE WHEN ? THEN NULL ELSE completed_at END,
+                    synced_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -187,14 +179,14 @@ class StateStore:
                     remote_file.filename,
                     remote_file.md5,
                     remote_file.relative_path,
-                    next_status,
-                    1 if metadata_changed else 0,
+                    metadata_changed,
+                    metadata_changed,
+                    metadata_changed,
                     synced_at,
-                    next_completed_at,
                     row["id"],
                 ),
             )
-            if path_changed:
+            if row["relative_path"] != remote_file.relative_path:
                 migrations.append(
                     PathMigration(
                         file_id=int(row["id"]),
@@ -209,151 +201,95 @@ class StateStore:
             updated += 1
 
         placeholders = ", ".join("?" for _ in active_source_ids)
-        if active_source_ids:
-            cursor.execute(
-                (
-                    "DELETE FROM files WHERE order_key = ? "
-                    f"AND source_id NOT IN ({placeholders})"
-                ),
-                [order_key, *active_source_ids],
-            )
-        else:
-            cursor.execute("DELETE FROM files WHERE order_key = ?", (order_key,))
+        cursor.execute(
+            "DELETE FROM files WHERE order_key = ? "
+            f"AND source_id NOT IN ({placeholders})",
+            [order_key, *active_source_ids],
+        )
 
         self._connection.commit()
         return inserted, updated, migrations
 
-    def reset_incomplete_downloads(self) -> int:
-        cursor = self._connection.execute(
-            (
-                "UPDATE files SET status = 'pending', "
-                "last_error = 'Download interrupted before completion.' "
-                "WHERE status = 'downloading'"
-            )
-        )
+    def _write(self, query: str, params: tuple[object, ...] = ()) -> int:
+        """Run and commit one statement, returning the number of changed rows."""
+        cursor = self._connection.execute(query, params)
         self._connection.commit()
         return cursor.rowcount
 
+    def reset_incomplete_downloads(self) -> int:
+        return self._write(
+            "UPDATE files SET status = 'pending', "
+            "last_error = 'Download interrupted before completion.' "
+            "WHERE status = 'downloading'"
+        )
+
     def list_files(
-        self, *, statuses: tuple[str, ...] | None = None
+        self, *, statuses: tuple[str, ...] | None = None, limit: int | None = None
     ) -> list[StoredFile]:
-        query = """
-            SELECT id, order_key, bundle_name, source_id, item_machine_name, item_name,
-                   platform, label, filename, md5, relative_path, status, last_error
-            FROM files
-        """
-        params: list[str] = []
+        query = f"SELECT {_STORED_FILE_COLUMNS} FROM files"
+        params: list[str | int] = []
         if statuses:
             placeholders = ", ".join("?" for _ in statuses)
             query += f" WHERE status IN ({placeholders})"
             params.extend(statuses)
         query += " ORDER BY bundle_name, item_name, filename"
-        rows = self._connection.execute(query, params).fetchall()
-        return [
-            StoredFile(
-                id=row["id"],
-                order_key=row["order_key"],
-                bundle_name=row["bundle_name"],
-                source_id=row["source_id"],
-                item_machine_name=row["item_machine_name"],
-                item_name=row["item_name"],
-                platform=row["platform"],
-                label=row["label"],
-                filename=row["filename"],
-                md5=row["md5"],
-                relative_path=row["relative_path"],
-                status=row["status"],
-                last_error=row["last_error"],
-            )
-            for row in rows
-        ]
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return [StoredFile(**row) for row in self._connection.execute(query, params)]
 
     def mark_downloading(self, file_id: int) -> None:
-        self._connection.execute(
+        self._write(
             "UPDATE files SET status = 'downloading', last_error = NULL WHERE id = ?",
             (file_id,),
         )
-        self._connection.commit()
 
     def mark_complete(self, file_id: int) -> None:
-        self._connection.execute(
-            (
-                "UPDATE files SET status = 'complete', last_error = NULL, "
-                "completed_at = ? WHERE id = ?"
-            ),
+        self._write(
+            "UPDATE files SET status = 'complete', last_error = NULL, "
+            "completed_at = ? WHERE id = ?",
             (_utc_now(), file_id),
+        )
+
+    def mark_verified(self, files: list[StoredFile]) -> None:
+        """Mark files complete in one transaction.
+
+        Files whose checksum or path was changed by a sync in the meantime are skipped.
+        """
+        completed_at = _utc_now()
+        self._connection.executemany(
+            "UPDATE files SET status = 'complete', last_error = NULL, "
+            "completed_at = ? WHERE id = ? AND md5 IS ? AND relative_path = ?",
+            [(completed_at, file.id, file.md5, file.relative_path) for file in files],
         )
         self._connection.commit()
 
     def mark_failed(self, file_id: int, message: str) -> None:
-        self._connection.execute(
-            (
-                "UPDATE files SET status = 'failed', last_error = ?, "
-                "completed_at = NULL WHERE id = ?"
-            ),
+        self._write(
+            "UPDATE files SET status = 'failed', last_error = ?, "
+            "completed_at = NULL WHERE id = ?",
             (message, file_id),
         )
-        self._connection.commit()
 
     def mark_pending(self, file_id: int, message: str | None = None) -> None:
-        self._connection.execute(
-            (
-                "UPDATE files SET status = 'pending', last_error = ?, "
-                "completed_at = NULL WHERE id = ?"
-            ),
+        self._write(
+            "UPDATE files SET status = 'pending', last_error = ?, "
+            "completed_at = NULL WHERE id = ?",
             (message, file_id),
         )
-        self._connection.commit()
 
     def retry_failed(self) -> int:
-        cursor = self._connection.execute(
-            (
-                "UPDATE files SET status = 'pending', last_error = NULL "
-                "WHERE status = 'failed'"
-            )
+        return self._write(
+            "UPDATE files SET status = 'pending', last_error = NULL "
+            "WHERE status = 'failed'"
         )
-        self._connection.commit()
-        return cursor.rowcount
 
     def status_counts(self) -> dict[str, int]:
-        rows = self._connection.execute(
-            "SELECT status, COUNT(*) AS count FROM files GROUP BY status"
-        ).fetchall()
-        return {row["status"]: int(row["count"]) for row in rows}
+        return dict(
+            self._connection.execute(
+                "SELECT status, COUNT(*) FROM files GROUP BY status"
+            ).fetchall()
+        )
 
     def order_count(self) -> int:
-        row = self._connection.execute(
-            "SELECT COUNT(*) AS count FROM orders"
-        ).fetchone()
-        return int(row["count"])
-
-    def failed_files(self, *, limit: int = 10) -> list[StoredFile]:
-        rows = self._connection.execute(
-            """
-            SELECT id, order_key, bundle_name, source_id, item_machine_name, item_name,
-                   platform, label, filename, md5, relative_path, status, last_error
-            FROM files
-            WHERE status = 'failed'
-            ORDER BY bundle_name, item_name, filename
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        return [
-            StoredFile(
-                id=row["id"],
-                order_key=row["order_key"],
-                bundle_name=row["bundle_name"],
-                source_id=row["source_id"],
-                item_machine_name=row["item_machine_name"],
-                item_name=row["item_name"],
-                platform=row["platform"],
-                label=row["label"],
-                filename=row["filename"],
-                md5=row["md5"],
-                relative_path=row["relative_path"],
-                status=row["status"],
-                last_error=row["last_error"],
-            )
-            for row in rows
-        ]
+        return self._connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0]

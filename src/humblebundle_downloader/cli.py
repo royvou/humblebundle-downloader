@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Coroutine
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import typer
 from rich.console import Console
@@ -18,7 +17,7 @@ from .config import (
     load_settings,
 )
 from .downloader import download_pending, sync_orders, verify_files
-from .humble_api import AuthError, HumbleApiClient, HumbleApiError
+from .humble_api import HumbleApiClient, HumbleApiError
 from .models import extract_order_key, parse_keys_text
 from .state import StateStore
 
@@ -35,30 +34,21 @@ def main() -> None:
 
 
 def _run_async(
-    async_fn: Callable[[], Awaitable[T]],
+    coroutine: Coroutine[Any, Any, T],
+    *,
+    errors: type[Exception] = HumbleApiError,
 ) -> T:
+    """Run a command's coroutine, reporting expected errors with exit code 1."""
     try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(async_fn())  # type: ignore[arg-type]
+        return asyncio.run(coroutine)
+    except errors as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
-    result: T | None = None
-    error: BaseException | None = None
 
-    def runner() -> None:
-        nonlocal result, error
-        try:
-            result = asyncio.run(async_fn())  # type: ignore[arg-type]
-        except BaseException as exc:  # noqa: BLE001
-            error = exc
-
-    thread = threading.Thread(target=runner, daemon=True)
-    thread.start()
-    thread.join()
-
-    if error is not None:
-        raise error
-    return result  # type: ignore[return-value]
+def _print_order_errors(errors: dict[str, str]) -> None:
+    for order_key, message in sorted(errors.items()):
+        console.print(f"[red]{order_key}[/red]: {message}")
 
 
 def _settings(*, require_session: bool) -> Settings:
@@ -87,13 +77,7 @@ def _collect_order_keys(keys: list[str] | None, keys_file: Path | None) -> list[
             )
         resolved.extend(parsed_keys)
 
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for key in resolved:
-        if key not in seen:
-            deduped.append(key)
-            seen.add(key)
-    return deduped
+    return list(dict.fromkeys(resolved))
 
 
 def _write_text_file(path: Path, contents: str, *, force: bool) -> str:
@@ -142,13 +126,7 @@ def auth_test() -> None:
         async with HumbleApiClient(settings.session or "") as client:
             await client.test_auth()
 
-    try:
-        _run_async(run)
-    except AuthError as exc:
-        raise typer.Exit(code=_fail(str(exc))) from exc
-    except HumbleApiError as exc:
-        raise typer.Exit(code=_fail(str(exc))) from exc
-
+    _run_async(run())
     console.print("HB_SESSION is valid.")
 
 
@@ -178,10 +156,13 @@ def sync(
 
     settings = _settings(require_session=True)
 
-    async def run() -> tuple[list[str], int, int, dict[str, str]]:
+    async def run() -> tuple[list[str], int, int, int, int, dict[str, str]]:
         async with HumbleApiClient(settings.session or "") as client:
-            await client.test_auth()
-            resolved_order_keys = order_keys or await client.discover_order_keys()
+            if order_keys:
+                await client.test_auth()
+                resolved_order_keys = order_keys
+            else:
+                resolved_order_keys = await client.discover_order_keys()
             if not resolved_order_keys:
                 raise HumbleApiError("No order keys were discovered for this account.")
             with StateStore(settings.db_path) as store:
@@ -193,12 +174,7 @@ def sync(
                 )
                 return resolved_order_keys, inserted, updated, migrated, skipped, errors
 
-    try:
-        synced_order_keys, inserted, updated, migrated, skipped, errors = _run_async(
-            run
-        )
-    except HumbleApiError as exc:
-        raise typer.Exit(code=_fail(str(exc))) from exc
+    synced_order_keys, inserted, updated, migrated, skipped, errors = _run_async(run())
 
     console.print(f"Synced {len(synced_order_keys) - len(errors)} order(s).")
     console.print(
@@ -219,9 +195,7 @@ def sync(
         console.print(
             f"Discovered {len(synced_order_keys)} order key(s) from the Humble account."
         )
-    if errors:
-        for order_key, message in sorted(errors.items()):
-            console.print(f"[red]{order_key}[/red]: {message}")
+    _print_order_errors(errors)
 
 
 @app.command()
@@ -237,7 +211,7 @@ def download(
     if effective_concurrency < 1:
         raise typer.BadParameter("--concurrency must be at least 1.")
 
-    async def run() -> tuple[int, int]:
+    async def run() -> tuple[int, int, dict[str, str]]:
         async with HumbleApiClient(settings.session or "") as client:
             await client.test_auth()
             with StateStore(settings.db_path) as store:
@@ -250,20 +224,29 @@ def download(
                     concurrency=effective_concurrency,
                 )
 
-    try:
-        completed, failed = _run_async(run)
-    except HumbleApiError as exc:
-        raise typer.Exit(code=_fail(str(exc))) from exc
-    except RuntimeError as exc:
-        raise typer.Exit(code=_fail(str(exc))) from exc
+    completed, failed, order_errors = _run_async(run(), errors=RuntimeError)
 
     console.print(f"Completed {completed} download(s).")
     if failed:
         console.print(f"[yellow]{failed} download(s) failed.[/yellow]")
+    if order_errors:
+        console.print(
+            f"[yellow]Skipped {len(order_errors)} order(s) that could not be fetched; "
+            "their files stay pending.[/yellow]"
+        )
+        _print_order_errors(order_errors)
 
 
 @app.command()
-def verify() -> None:
+def verify(
+    concurrency: int = typer.Option(
+        1,
+        "--concurrency",
+        min=1,
+        help="Files to check at the same time. Higher can be faster on SSDs, "
+        "but can be slower on hard drives and network storage.",
+    ),
+) -> None:
     """Verify local files and queue missing or invalid files for redownload."""
 
     settings = _settings(require_session=False)
@@ -273,6 +256,7 @@ def verify() -> None:
             output_dir=settings.output_dir,
             formats=settings.formats,
             platforms=settings.platforms,
+            concurrency=concurrency,
         )
     console.print(f"Checked {checked} file(s).")
     console.print(f"Queued {repaired} file(s) for redownload.")
@@ -303,7 +287,7 @@ def status() -> None:
             table.add_row(status_name, str(counts.get(status_name, 0)))
         console.print(table)
 
-        failures = store.failed_files(limit=10)
+        failures = store.list_files(statuses=("failed",), limit=10)
         if failures:
             failure_table = Table(title="Recent Failures")
             failure_table.add_column("File")
@@ -313,8 +297,3 @@ def status() -> None:
                     file.relative_path, file.last_error or "unknown error"
                 )
             console.print(failure_table)
-
-
-def _fail(message: str) -> int:
-    console.print(f"[red]{message}[/red]")
-    return 1

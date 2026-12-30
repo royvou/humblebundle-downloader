@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from urllib.parse import parse_qs, urlparse
@@ -125,59 +126,36 @@ def _source_id(
     )
 
 
+def _append_to_stem(filename: str, suffix: str) -> str:
+    stem, dot, extension = filename.rpartition(".")
+    return f"{stem or filename}{suffix}{dot}{extension if dot else ''}"
+
+
 def _with_unique_paths(files: list[RemoteFile]) -> list[RemoteFile]:
-    groups: dict[tuple[str, str, str], list[RemoteFile]] = {}
-    for remote_file in files:
-        key = (remote_file.bundle_name, remote_file.item_name, remote_file.filename)
-        groups.setdefault(key, []).append(remote_file)
+    name_counts = Counter(
+        (file.bundle_name, file.item_name, file.filename) for file in files
+    )
 
     updated: list[RemoteFile] = []
     used_paths: set[str] = set()
-    for remote_file in files:
-        group = groups[
-            (remote_file.bundle_name, remote_file.item_name, remote_file.filename)
-        ]
-        filename = remote_file.filename
-        if len(group) > 1:
-            stem, dot, suffix = filename.rpartition(".")
-            stem = stem or filename
-            label_fragment = sanitize_component(
-                f"{remote_file.platform}-{remote_file.label}"
-            )
-            filename = f"{stem} [{label_fragment}]"
-            if dot:
-                filename = f"{filename}.{suffix}"
+    for file in files:
+        base_name = file.filename
+        if name_counts[file.bundle_name, file.item_name, file.filename] > 1:
+            label = sanitize_component(f"{file.platform}-{file.label}")
+            base_name = _append_to_stem(base_name, f" [{label}]")
 
-        candidate = str(
-            PurePosixPath(
-                sanitize_component(remote_file.bundle_name),
-                sanitize_component(remote_file.item_name),
-                filename,
-            )
+        folder = PurePosixPath(
+            sanitize_component(file.bundle_name), sanitize_component(file.item_name)
         )
+        filename = base_name
+        counter = 2
+        while str(folder / filename) in used_paths:
+            filename = _append_to_stem(base_name, f" ({counter})")
+            counter += 1
 
-        if candidate in used_paths:
-            stem, dot, suffix = filename.rpartition(".")
-            stem = stem or filename
-            counter = 2
-            while True:
-                deduped = f"{stem} ({counter})"
-                if dot:
-                    deduped = f"{deduped}.{suffix}"
-                candidate = str(
-                    PurePosixPath(
-                        sanitize_component(remote_file.bundle_name),
-                        sanitize_component(remote_file.item_name),
-                        deduped,
-                    )
-                )
-                if candidate not in used_paths:
-                    filename = deduped
-                    break
-                counter += 1
-
-        used_paths.add(candidate)
-        updated.append(replace(remote_file, filename=filename, relative_path=candidate))
+        relative_path = str(folder / filename)
+        used_paths.add(relative_path)
+        updated.append(replace(file, filename=filename, relative_path=relative_path))
 
     return updated
 
