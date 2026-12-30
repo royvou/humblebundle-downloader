@@ -97,7 +97,7 @@ Important behavior:
 
 - the command resets interrupted `downloading` records back to `pending` before starting
 - existing local files are reused when they already match the expected MD5
-- each file is retried automatically before the CLI marks it as failed, except for permanent errors such as a 404
+- each transfer is retried automatically before the CLI marks the file as failed, except for permanent errors such as a 404
 - if an order cannot be fetched, its files stay pending and the other orders are still downloaded; the command only exits with an error when no order can be fetched
 
 ## `hb verify`

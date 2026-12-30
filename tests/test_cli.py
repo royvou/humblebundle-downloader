@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -346,7 +347,7 @@ def test_download_reports_skipped_orders(tmp_path: Path, monkeypatch) -> None:
     assert "KEY: not found" in result.output
 
 
-@pytest.mark.parametrize("failure", ["timeout", "html", "null"])
+@pytest.mark.parametrize("failure", ["timeout", "html", "null", "bad-url"])
 def test_sync_fails_when_an_order_has_no_usable_response(
     tmp_path: Path, monkeypatch, failure: str
 ) -> None:
@@ -357,7 +358,15 @@ def test_sync_fails_when_an_order_has_no_usable_response(
             return httpx.Response(200, json={"product": {"human_name": "Bundle"}})
         if failure == "timeout":
             raise httpx.ReadTimeout("")
-        return httpx.Response(200, text="<html>" if failure == "html" else "null")
+        download = {"url": {"web": "https://[broken/a.pdf"}}
+        bodies = {
+            "html": "<html>",
+            "null": "null",
+            "bad-url": json.dumps(
+                {"subproducts": [{"downloads": [{"download_struct": [download]}]}]}
+            ),
+        }
+        return httpx.Response(200, text=bodies[failure])
 
     _use_fake_server(monkeypatch, tmp_path, handler)
 

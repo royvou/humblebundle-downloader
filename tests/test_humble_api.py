@@ -163,7 +163,34 @@ def test_non_json_response_becomes_api_error() -> None:
         )
 
 
-@pytest.mark.parametrize("payload", [[], "text", 1])
+@pytest.mark.parametrize("payload", [[], "text", 1, {}, {"message": "unavailable"}])
 def test_fetch_order_rejects_unexpected_shape(payload: object) -> None:
     with pytest.raises(HumbleApiError, match="unexpected response"):
         _call(200, payload, "fetch_order", "K")
+
+
+def test_session_cookie_set_by_server_is_withheld_from_other_hosts() -> None:
+    sent: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent[request.url.host] = request.headers.get("cookie")
+        if request.url.host != "www.humblebundle.com":
+            return httpx.Response(200)
+        headers = [
+            ("set-cookie", "_simpleauth_sess=NEW; Domain=.humblebundle.com; Path=/"),
+            ("set-cookie", "other=1; Domain=.humblebundle.com; Path=/"),
+        ]
+        return httpx.Response(200, json=[], headers=headers)
+
+    async def use(client: HumbleApiClient) -> None:
+        await client.test_auth()
+        for host in ("dl.humblebundle.com", "files.www.humblebundle.com"):
+            async with client.stream(f"https://{host}/file.pdf"):
+                pass
+        await client.test_auth()
+
+    _run_with(handler, use)
+
+    assert "_simpleauth_sess=NEW" in (sent["www.humblebundle.com"] or "")
+    assert sent["dl.humblebundle.com"] == "other=1"
+    assert sent["files.www.humblebundle.com"] == "other=1"

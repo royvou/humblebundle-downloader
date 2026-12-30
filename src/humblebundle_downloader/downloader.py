@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from .humble_api import HumbleApiClient, NoUsableResponseError
+from .humble_api import HumbleApiClient, HumbleApiError, NoUsableResponseError
 from .models import RemoteFile, matches_filters, parse_order_payload
 from .state import PathMigration, StateStore, StoredFile
 
@@ -49,6 +50,22 @@ def _list_matching_files(
     ]
 
 
+async def _fetch_order_files(
+    client: HumbleApiClient, order_keys: list[str]
+) -> tuple[dict[str, tuple[str, list[RemoteFile]]], dict[str, HumbleApiError]]:
+    """Return each order's bundle name and files, plus errors for orders that failed."""
+    payloads, errors = await client.fetch_orders(order_keys, concurrency=2)
+    orders: dict[str, tuple[str, list[RemoteFile]]] = {}
+    for order_key, payload in payloads.items():
+        try:
+            orders[order_key] = parse_order_payload(order_key, payload)
+        except ValueError as exc:
+            errors[order_key] = NoUsableResponseError(
+                f"Failed to fetch order '{order_key}': {exc}"
+            )
+    return orders, errors
+
+
 async def sync_orders(
     *,
     client: HumbleApiClient,
@@ -56,7 +73,7 @@ async def sync_orders(
     order_keys: list[str],
     output_dir: Path,
 ) -> tuple[int, int, int, int, dict[str, str]]:
-    payloads, errors = await client.fetch_orders(order_keys, concurrency=2)
+    orders, errors = await _fetch_order_files(client, order_keys)
     for error in errors.values():
         if isinstance(error, NoUsableResponseError):
             raise error
@@ -64,8 +81,7 @@ async def sync_orders(
     updated = 0
     migrated = 0
     skipped = 0
-    for order_key, payload in payloads.items():
-        bundle_name, remote_files = parse_order_payload(order_key, payload)
+    for order_key, (bundle_name, remote_files) in orders.items():
         order_inserted, order_updated, migrations = store.upsert_order_files(
             order_key, bundle_name, remote_files
         )
@@ -134,16 +150,16 @@ async def _refresh_remote_files(
     client: HumbleApiClient, order_keys: list[str]
 ) -> tuple[dict[str, RemoteFile], dict[str, str]]:
     """Return remote files by source ID, plus errors for orders that failed."""
-    payloads, errors = await client.fetch_orders(order_keys, concurrency=2)
-    if errors and not payloads:
+    orders, errors = await _fetch_order_files(client, order_keys)
+    if errors and not orders:
         sample = "; ".join(f"{key}: {errors[key]}" for key in sorted(errors))
         raise RuntimeError(sample)
 
-    remote_by_source: dict[str, RemoteFile] = {}
-    for order_key, payload in payloads.items():
-        _, remote_files = parse_order_payload(order_key, payload)
-        for remote_file in remote_files:
-            remote_by_source[remote_file.source_id] = remote_file
+    remote_by_source = {
+        remote_file.source_id: remote_file
+        for _, remote_files in orders.values()
+        for remote_file in remote_files
+    }
     messages = {order_key: str(error) for order_key, error in errors.items()}
     return remote_by_source, messages
 
@@ -221,6 +237,8 @@ async def download_pending(
             try:
                 async with semaphore:
                     await fetch(file)
+            except sqlite3.Error:
+                raise  # The database failed, not this file.
             except Exception as exc:  # noqa: BLE001
                 store.mark_failed(file.id, str(exc) or type(exc).__name__)
                 failed += 1

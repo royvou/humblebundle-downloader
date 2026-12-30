@@ -504,3 +504,37 @@ def test_parallel_verify_stops_hashing_when_the_database_fails(
 
     assert threading.active_count() == before
     assert len(hashed) < 24
+
+
+def test_download_stops_on_database_errors(harness: Harness, monkeypatch) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+
+    def locked(_: int) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(harness.store, "mark_downloading", locked)
+
+    with pytest.raises(sqlite3.OperationalError):
+        harness.download()
+
+    assert harness.stored("a.pdf").status == "pending"
+
+
+def test_sync_keeps_files_when_response_is_not_an_order(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+    harness.payload = {"message": "service unavailable"}
+
+    async def run() -> dict[str, str]:
+        async with harness.client() as client:
+            *_, errors = await downloader.sync_orders(
+                client=client,
+                store=harness.store,
+                order_keys=["KEY"],
+                output_dir=harness.output_dir,
+            )
+            return errors
+
+    assert asyncio.run(run()) == {
+        "KEY": "Failed to fetch order 'KEY': unexpected response."
+    }
+    assert [file.filename for file in harness.store.list_files()] == ["a.pdf"]

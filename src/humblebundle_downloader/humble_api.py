@@ -5,6 +5,9 @@ from contextlib import AbstractAsyncContextManager
 
 import httpx
 
+_API_HOST = "www.humblebundle.com"
+_SESSION_COOKIE = "_simpleauth_sess"
+
 
 class HumbleApiError(RuntimeError):
     """Raised for Humble API failures."""
@@ -40,19 +43,28 @@ def _extract_gamekeys(payload: object) -> list[str]:
     return gamekeys
 
 
+async def _withhold_session(request: httpx.Request) -> None:
+    """Drop the session cookie from requests that don't go to the API over HTTPS.
+
+    httpx calls this for redirects too. The cookie's domain isn't enough, because the
+    server can replace the cookie with one that is valid for every subdomain.
+    """
+    if request.url.scheme == "https" and request.url.host == _API_HOST:
+        return
+    cookies = request.headers.pop("cookie", "").split("; ")
+    others = [c for c in cookies if c and not c.startswith(f"{_SESSION_COOKIE}=")]
+    if others:
+        request.headers["cookie"] = "; ".join(others)
+
+
 class HumbleApiClient:
     def __init__(
         self, session: str, *, transport: httpx.AsyncBaseTransport | None = None
     ) -> None:
-        # Order files live on other hosts, which must not receive the session. It must
-        # not leak over plain HTTP either, which httpx.Cookies.set can't express.
-        cookies = httpx.Cookies()
-        cookies.set("_simpleauth_sess", session, domain="www.humblebundle.com")
-        for cookie in cookies.jar:
-            cookie.secure = True
         self._client = httpx.AsyncClient(
-            base_url="https://www.humblebundle.com",
-            cookies=cookies,
+            base_url=f"https://{_API_HOST}",
+            cookies={_SESSION_COOKIE: session},
+            event_hooks={"request": [_withhold_session]},
             follow_redirects=True,
             timeout=httpx.Timeout(60.0),
             headers={
@@ -120,12 +132,14 @@ class HumbleApiClient:
                 raise OrderKeyError(f"Order key '{order_key}' was not found.") from exc
             raise
 
+        unexpected = f"Failed to fetch order '{order_key}': unexpected response."
         if not isinstance(payload, dict):
-            raise NoUsableResponseError(
-                f"Failed to fetch order '{order_key}': unexpected response."
-            )
+            raise NoUsableResponseError(unexpected)
         if payload.get("_errors"):
             raise HumbleApiError(f"Humble API returned an error for '{order_key}'.")
+        if "product" not in payload and "subproducts" not in payload:
+            # Syncing this as an empty order would delete the order's known files.
+            raise HumbleApiError(unexpected)
         return payload
 
     async def fetch_orders(
