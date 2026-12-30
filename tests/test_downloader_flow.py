@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from pathlib import Path
+
+import httpx
+import pytest
+
+from humblebundle_downloader import downloader
+from humblebundle_downloader.downloader import download_pending, verify_files
+from humblebundle_downloader.humble_api import HumbleApiClient
+from humblebundle_downloader.state import StateStore, StoredFile
+
+CONTENT = b"file contents"
+CONTENT_MD5 = hashlib.md5(CONTENT).hexdigest()
+
+
+def _order_payload(files: dict[str, str | None]) -> dict[str, object]:
+    return {
+        "product": {"human_name": "Bundle"},
+        "subproducts": [
+            {
+                "human_name": "Item",
+                "machine_name": "item",
+                "downloads": [
+                    {
+                        "platform": "ebook",
+                        "download_struct": [
+                            {
+                                "name": name,
+                                "md5": md5,
+                                "url": {"web": f"https://cdn.example.test/{name}"},
+                            }
+                            for name, md5 in files.items()
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+class Harness:
+    """A store synced with one order, plus a fake Humble server and CDN."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.output_dir = tmp_path / "downloads"
+        self.store = StateStore(tmp_path / "hb.sqlite3")
+        self.payload: dict[str, object] = {}
+        self.cdn_requests: list[str] = []
+        self.cdn_responses: list[httpx.Response] = []
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.humblebundle.com":
+            return httpx.Response(200, json=self.payload)
+        self.cdn_requests.append(request.url.path)
+        if self.cdn_responses:
+            return self.cdn_responses.pop(0)
+        return httpx.Response(200, content=CONTENT)
+
+    def sync(self, files: dict[str, str | None]) -> None:
+        self.payload = _order_payload(files)
+
+        async def run() -> None:
+            async with self.client() as client:
+                await downloader.sync_orders(
+                    client=client,
+                    store=self.store,
+                    order_keys=["KEY"],
+                    output_dir=self.output_dir,
+                )
+
+        asyncio.run(run())
+
+    def client(self) -> HumbleApiClient:
+        return HumbleApiClient("session", transport=httpx.MockTransport(self._handle))
+
+    def download(
+        self, *, formats: tuple[str, ...] = (), concurrency: int = 2
+    ) -> tuple[int, int]:
+        async def run() -> tuple[int, int]:
+            async with self.client() as client:
+                return await download_pending(
+                    client=client,
+                    store=self.store,
+                    output_dir=self.output_dir,
+                    formats=formats,
+                    platforms=(),
+                    concurrency=concurrency,
+                )
+
+        return asyncio.run(run())
+
+    def verify(self, *, formats: tuple[str, ...] = ()) -> tuple[int, int]:
+        return verify_files(
+            store=self.store,
+            output_dir=self.output_dir,
+            formats=formats,
+            platforms=(),
+        )
+
+    def path(self, name: str) -> Path:
+        return self.output_dir / "Bundle" / "Item" / name
+
+    def write(self, name: str, contents: bytes) -> None:
+        self.path(name).parent.mkdir(parents=True, exist_ok=True)
+        self.path(name).write_bytes(contents)
+
+    def stored(self, name: str) -> StoredFile:
+        return next(file for file in self.store.list_files() if file.filename == name)
+
+
+@pytest.fixture
+def harness(tmp_path: Path, monkeypatch):
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(downloader.asyncio, "sleep", no_sleep)
+    harness = Harness(tmp_path)
+    yield harness
+    harness.store.close()
+
+
+def test_download_writes_file_and_marks_complete(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "b.pdf": None})
+
+    assert harness.download() == (2, 0)
+
+    assert harness.path("a.pdf").read_bytes() == CONTENT
+    assert harness.path("b.pdf").read_bytes() == CONTENT
+    assert harness.store.status_counts() == {"complete": 2}
+    assert not list(harness.output_dir.rglob("*.part"))
+
+
+def test_download_only_touches_files_matching_filters(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "b.epub": CONTENT_MD5})
+
+    assert harness.download(formats=("pdf",)) == (1, 0)
+
+    assert harness.cdn_requests == ["/a.pdf"]
+    assert harness.stored("b.epub").status == "pending"
+
+
+def test_download_reuses_valid_existing_files(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "no-md5.pdf": None})
+    harness.write("a.pdf", CONTENT)
+    harness.write("no-md5.pdf", b"anything")
+
+    assert harness.download() == (2, 0)
+
+    assert harness.cdn_requests == []
+    assert harness.store.status_counts() == {"complete": 2}
+    assert harness.path("no-md5.pdf").read_bytes() == b"anything"
+
+
+def test_download_replaces_existing_file_with_wrong_md5(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+    harness.write("a.pdf", b"corrupt")
+
+    assert harness.download() == (1, 0)
+
+    assert harness.path("a.pdf").read_bytes() == CONTENT
+
+
+def test_download_fails_file_missing_from_order_metadata(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "gone.pdf": CONTENT_MD5})
+    harness.payload = _order_payload({"a.pdf": CONTENT_MD5})
+
+    assert harness.download() == (1, 1)
+
+    assert harness.stored("gone.pdf").status == "failed"
+    assert (
+        harness.stored("gone.pdf").last_error
+        == "File is no longer present in the synced order metadata."
+    )
+
+
+def test_download_recovers_after_transient_failure(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+    harness.cdn_responses = [httpx.Response(503), httpx.Response(200, content=b"bad")]
+
+    assert harness.download() == (1, 0)
+
+    assert len(harness.cdn_requests) == 3
+    assert harness.path("a.pdf").read_bytes() == CONTENT
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        ({"status_code": 404}, "Download failed with status 404."),
+        (
+            {"status_code": 200, "content": b"bad"},
+            "Downloaded file failed MD5 verification.",
+        ),
+    ],
+)
+def test_download_marks_failed_after_three_attempts(
+    harness: Harness, response: dict, message: str
+) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+    harness.cdn_responses = [httpx.Response(**response) for _ in range(3)]
+
+    assert harness.download() == (0, 1)
+
+    assert len(harness.cdn_requests) == 3
+    assert harness.stored("a.pdf").status == "failed"
+    assert harness.stored("a.pdf").last_error == message
+    assert not harness.path("a.pdf").exists()
+    assert not list(harness.output_dir.rglob("*.part"))
+
+
+def test_verify_requeues_missing_and_corrupt_files(harness: Harness) -> None:
+    harness.sync(
+        {
+            "good.pdf": CONTENT_MD5,
+            "no-md5.pdf": None,
+            "corrupt.pdf": CONTENT_MD5,
+            "missing.pdf": CONTENT_MD5,
+            "filtered.epub": CONTENT_MD5,
+        }
+    )
+    harness.write("good.pdf", CONTENT)
+    harness.write("no-md5.pdf", b"anything")
+    harness.write("corrupt.pdf", b"corrupt")
+
+    assert harness.verify(formats=("pdf",)) == (4, 2)
+
+    assert harness.stored("good.pdf").status == "complete"
+    assert harness.stored("no-md5.pdf").status == "complete"
+    corrupt = harness.stored("corrupt.pdf")
+    assert (corrupt.status, corrupt.last_error) == (
+        "pending",
+        "Local file failed MD5 verification.",
+    )
+    missing = harness.stored("missing.pdf")
+    assert (missing.status, missing.last_error) == (
+        "pending",
+        "Local file is missing.",
+    )
+    assert harness.stored("filtered.epub").last_error is None

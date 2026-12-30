@@ -86,3 +86,45 @@ def test_parse_order_payload_falls_back_when_no_year_exists() -> None:
 
 def test_sanitize_component_trims_windows_unsafe_characters() -> None:
     assert sanitize_component("  Bad:<Name>?*  ") == "Bad__Name___"
+
+
+def test_parse_order_payload_disambiguates_identical_names() -> None:
+    def download(name: str, filename: str) -> dict[str, object]:
+        return {"name": name, "url": {"web": f"https://cdn.example.test/{filename}"}}
+
+    payload = {
+        "product": {"human_name": "Bundle"},
+        "subproducts": [
+            {
+                "human_name": "Item",
+                "machine_name": "item",
+                "downloads": [
+                    {
+                        "platform": "ebook",
+                        "download_struct": [
+                            download("PDF", "a.pdf"),
+                            download("PDF", "a.pdf"),
+                            download("HD", "a.pdf"),
+                            download("X", "README"),
+                            download("X", "README"),
+                            download("X", "unique.pdf"),
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+    _, files = parse_order_payload("KEY123", payload)
+
+    assert [file.relative_path for file in files] == [
+        "Bundle/Item/a [ebook-pdf].pdf",
+        "Bundle/Item/a [ebook-pdf] (2).pdf",
+        "Bundle/Item/a [ebook-hd].pdf",
+        "Bundle/Item/README [ebook-x]",
+        "Bundle/Item/README [ebook-x] (2)",
+        "Bundle/Item/unique.pdf",
+    ]
+    assert [file.filename for file in files] == [
+        file.relative_path.rsplit("/", 1)[1] for file in files
+    ]
