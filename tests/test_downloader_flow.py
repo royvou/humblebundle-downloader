@@ -12,6 +12,7 @@ import pytest
 from humblebundle_downloader import downloader
 from humblebundle_downloader.downloader import download_pending, verify_files
 from humblebundle_downloader.humble_api import HumbleApiClient
+from humblebundle_downloader.models import RemoteFile
 from humblebundle_downloader.state import StateStore, StoredFile
 
 CONTENT = b"file contents"
@@ -52,9 +53,13 @@ class Harness:
         self.payload: dict[str, object] = {}
         self.cdn_requests: list[str] = []
         self.cdn_responses: list[httpx.Response] = []
+        self.broken_orders: set[str] = set()
+        self.order_errors: dict[str, str] = {}
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "www.humblebundle.com":
+            if request.url.path.rsplit("/", 1)[1] in self.broken_orders:
+                return httpx.Response(404)
             return httpx.Response(200, json=self.payload)
         self.cdn_requests.append(request.url.path)
         if self.cdn_responses:
@@ -81,7 +86,7 @@ class Harness:
     def download(
         self, *, formats: tuple[str, ...] = (), concurrency: int = 2
     ) -> tuple[int, int]:
-        async def run() -> tuple[int, int]:
+        async def run() -> tuple[int, int, dict[str, str]]:
             async with self.client() as client:
                 return await download_pending(
                     client=client,
@@ -92,14 +97,18 @@ class Harness:
                     concurrency=concurrency,
                 )
 
-        return asyncio.run(run())
+        completed, failed, self.order_errors = asyncio.run(run())
+        return completed, failed
 
-    def verify(self, *, formats: tuple[str, ...] = ()) -> tuple[int, int]:
+    def verify(
+        self, *, formats: tuple[str, ...] = (), concurrency: int = 1
+    ) -> tuple[int, int]:
         return verify_files(
             store=self.store,
             output_dir=self.output_dir,
             formats=formats,
             platforms=(),
+            concurrency=concurrency,
         )
 
     def path(self, name: str) -> Path:
@@ -191,7 +200,8 @@ def test_download_recovers_after_transient_failure(harness: Harness) -> None:
 @pytest.mark.parametrize(
     ("response", "message"),
     [
-        ({"status_code": 404}, "Download failed with status 404."),
+        ({"status_code": 503}, "Download failed with status 503."),
+        ({"status_code": 429}, "Download failed with status 429."),
         (
             {"status_code": 200, "content": b"bad"},
             "Downloaded file failed MD5 verification.",
@@ -213,7 +223,10 @@ def test_download_marks_failed_after_three_attempts(
     assert not list(harness.output_dir.rglob("*.part"))
 
 
-def test_verify_requeues_missing_and_corrupt_files(harness: Harness) -> None:
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_verify_requeues_missing_and_corrupt_files(
+    harness: Harness, concurrency: int
+) -> None:
     harness.sync(
         {
             "good.pdf": CONTENT_MD5,
@@ -227,7 +240,7 @@ def test_verify_requeues_missing_and_corrupt_files(harness: Harness) -> None:
     harness.write("no-md5.pdf", b"anything")
     harness.write("corrupt.pdf", b"corrupt")
 
-    assert harness.verify(formats=("pdf",)) == (4, 2)
+    assert harness.verify(formats=("pdf",), concurrency=concurrency) == (4, 2)
 
     assert harness.stored("good.pdf").status == "complete"
     assert harness.stored("no-md5.pdf").status == "complete"
@@ -244,7 +257,10 @@ def test_verify_requeues_missing_and_corrupt_files(harness: Harness) -> None:
     assert harness.stored("filtered.epub").last_error is None
 
 
-def test_verify_keeps_results_when_interrupted(harness: Harness, monkeypatch) -> None:
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_verify_keeps_results_when_interrupted(
+    harness: Harness, monkeypatch, concurrency: int
+) -> None:
     harness.sync({"a.pdf": CONTENT_MD5, "b.pdf": CONTENT_MD5})
     harness.write("a.pdf", CONTENT)
     harness.write("b.pdf", CONTENT)
@@ -257,7 +273,7 @@ def test_verify_keeps_results_when_interrupted(harness: Harness, monkeypatch) ->
     monkeypatch.setattr(downloader, "md5_for_file", interrupt_on_b)
 
     with pytest.raises(KeyboardInterrupt):
-        harness.verify()
+        harness.verify(concurrency=concurrency)
 
     assert harness.stored("a.pdf").status == "complete"
     assert harness.stored("b.pdf").status == "pending"
@@ -289,3 +305,73 @@ def test_download_concurrency_limits_hashing_of_existing_files(
 
     assert harness.download(concurrency=2) == (8, 0)
     assert peak <= 2
+
+
+@pytest.mark.parametrize("status", [403, 404, 410])
+def test_download_does_not_retry_permanent_errors(
+    harness: Harness, status: int
+) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+    harness.cdn_responses = [httpx.Response(status)]
+
+    assert harness.download() == (0, 1)
+
+    assert len(harness.cdn_requests) == 1
+    assert (
+        harness.stored("a.pdf").last_error == f"Download failed with status {status}."
+    )
+
+
+def test_download_continues_past_unreadable_existing_file(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5, "b.pdf": CONTENT_MD5})
+    harness.path("a.pdf").mkdir(parents=True)
+
+    assert harness.download() == (1, 1)
+
+    assert harness.stored("a.pdf").status == "failed"
+    assert "Is a directory" in harness.stored("a.pdf").last_error
+    assert harness.stored("b.pdf").status == "complete"
+
+
+def test_download_records_error_type_when_message_is_empty(
+    harness: Harness, monkeypatch
+) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+
+    def time_out(*_: object) -> None:
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(HumbleApiClient, "stream", time_out)
+
+    assert harness.download() == (0, 1)
+    assert harness.stored("a.pdf").last_error == "ReadTimeout"
+
+
+def test_download_skips_only_orders_that_cannot_be_fetched(harness: Harness) -> None:
+    harness.sync({"a.pdf": CONTENT_MD5})
+    harness.store.upsert_order_files(
+        "BROKEN",
+        "Other",
+        [
+            RemoteFile(
+                order_key="BROKEN",
+                bundle_name="Other",
+                item_machine_name="item",
+                item_name="Item",
+                platform="ebook",
+                label="pdf",
+                filename="b.pdf",
+                md5=None,
+                url="https://cdn.example.test/b.pdf",
+                source_id="BROKEN|b",
+                relative_path="Other/Item/b.pdf",
+            )
+        ],
+    )
+    harness.broken_orders = {"BROKEN"}
+
+    assert harness.download() == (1, 0)
+
+    assert harness.order_errors == {"BROKEN": "Order key 'BROKEN' was not found."}
+    assert harness.stored("a.pdf").status == "complete"
+    assert harness.stored("b.pdf").status == "pending"

@@ -316,3 +316,25 @@ def test_sync_discovery_requests_order_list_once(tmp_path: Path, monkeypatch) ->
 
     assert result.exit_code == 0
     assert requests == ["/api/v1/user/order", "/api/v1/order/ABC123"]
+
+
+def test_verify_rejects_invalid_concurrency(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HB_DB_PATH", str(tmp_path / "hb.sqlite3"))
+
+    result = CliRunner().invoke(app, ["verify", "--concurrency", "0"])
+
+    assert result.exit_code == 2
+
+
+def test_download_reports_skipped_orders(tmp_path: Path, monkeypatch) -> None:
+    _use_fake_server(monkeypatch, tmp_path, lambda _: httpx.Response(200, json=[]))
+    monkeypatch.setattr(
+        cli, "download_pending", AsyncMock(return_value=(3, 0, {"KEY": "not found"}))
+    )
+
+    result = CliRunner().invoke(app, ["download"])
+
+    assert result.exit_code == 0
+    assert "Completed 3 download(s)." in result.output
+    assert "Skipped 1 order(s)" in result.output
+    assert "KEY: not found" in result.output

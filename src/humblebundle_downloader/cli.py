@@ -46,6 +46,11 @@ def _run_async(
         raise typer.Exit(code=1) from exc
 
 
+def _print_order_errors(errors: dict[str, str]) -> None:
+    for order_key, message in sorted(errors.items()):
+        console.print(f"[red]{order_key}[/red]: {message}")
+
+
 def _settings(*, require_session: bool) -> Settings:
     try:
         return load_settings(require_session=require_session)
@@ -190,9 +195,7 @@ def sync(
         console.print(
             f"Discovered {len(synced_order_keys)} order key(s) from the Humble account."
         )
-    if errors:
-        for order_key, message in sorted(errors.items()):
-            console.print(f"[red]{order_key}[/red]: {message}")
+    _print_order_errors(errors)
 
 
 @app.command()
@@ -208,7 +211,7 @@ def download(
     if effective_concurrency < 1:
         raise typer.BadParameter("--concurrency must be at least 1.")
 
-    async def run() -> tuple[int, int]:
+    async def run() -> tuple[int, int, dict[str, str]]:
         async with HumbleApiClient(settings.session or "") as client:
             await client.test_auth()
             with StateStore(settings.db_path) as store:
@@ -221,15 +224,29 @@ def download(
                     concurrency=effective_concurrency,
                 )
 
-    completed, failed = _run_async(run(), errors=RuntimeError)
+    completed, failed, order_errors = _run_async(run(), errors=RuntimeError)
 
     console.print(f"Completed {completed} download(s).")
     if failed:
         console.print(f"[yellow]{failed} download(s) failed.[/yellow]")
+    if order_errors:
+        console.print(
+            f"[yellow]Skipped {len(order_errors)} order(s) that could not be fetched; "
+            "their files stay pending.[/yellow]"
+        )
+        _print_order_errors(order_errors)
 
 
 @app.command()
-def verify() -> None:
+def verify(
+    concurrency: int = typer.Option(
+        1,
+        "--concurrency",
+        min=1,
+        help="Files to check at the same time. Higher is faster on SSDs, "
+        "but can be slower on hard drives and network storage.",
+    ),
+) -> None:
     """Verify local files and queue missing or invalid files for redownload."""
 
     settings = _settings(require_session=False)
@@ -239,6 +256,7 @@ def verify() -> None:
             output_dir=settings.output_dir,
             formats=settings.formats,
             platforms=settings.platforms,
+            concurrency=concurrency,
         )
     console.print(f"Checked {checked} file(s).")
     console.print(f"Queued {repaired} file(s) for redownload.")

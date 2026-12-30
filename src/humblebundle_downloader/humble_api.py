@@ -9,6 +9,10 @@ import httpx
 class HumbleApiError(RuntimeError):
     """Raised for Humble API failures."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class AuthError(HumbleApiError):
     """Raised when the configured session is invalid."""
@@ -16,13 +20,6 @@ class AuthError(HumbleApiError):
 
 class OrderKeyError(HumbleApiError):
     """Raised when an order key is missing or invalid."""
-
-
-def _raise_for_status(response: httpx.Response, action: str) -> None:
-    if response.status_code == 401:
-        raise AuthError("HB_SESSION is invalid or expired.")
-    if response.status_code >= 400:
-        raise HumbleApiError(f"Failed to {action} ({response.status_code}).")
 
 
 def _extract_gamekeys(payload: object) -> list[str]:
@@ -43,9 +40,12 @@ class HumbleApiClient:
     def __init__(
         self, session: str, *, transport: httpx.AsyncBaseTransport | None = None
     ) -> None:
+        # Order files live on other hosts, which must not receive the session.
+        cookies = httpx.Cookies()
+        cookies.set("_simpleauth_sess", session, domain=".humblebundle.com")
         self._client = httpx.AsyncClient(
             base_url="https://www.humblebundle.com",
-            cookies={"_simpleauth_sess": session},
+            cookies=cookies,
             follow_redirects=True,
             timeout=httpx.Timeout(60.0),
             headers={
@@ -67,24 +67,52 @@ class HumbleApiClient:
     def stream(self, url: str) -> AbstractAsyncContextManager[httpx.Response]:
         return self._client.stream("GET", url)
 
+    async def _get_json(
+        self, path: str, *, action: str, params: dict[str, str] | None = None
+    ) -> object:
+        try:
+            response = await self._client.get(path, params=params)
+        except httpx.RequestError as exc:
+            # Timeouts usually carry no message, so fall back to the error type.
+            reason = str(exc) or type(exc).__name__
+            raise HumbleApiError(f"Failed to {action}: {reason}") from exc
+
+        if response.status_code == 401:
+            raise AuthError("HB_SESSION is invalid or expired.")
+        if response.status_code >= 400:
+            raise HumbleApiError(
+                f"Failed to {action} ({response.status_code}).",
+                status_code=response.status_code,
+            )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise HumbleApiError(
+                f"Failed to {action}: the response is not valid JSON."
+            ) from exc
+
     async def test_auth(self) -> None:
         await self.discover_order_keys()
 
     async def discover_order_keys(self) -> list[str]:
         """Return the account's order keys, validating HB_SESSION along the way."""
-        response = await self._client.get("/api/v1/user/order")
-        _raise_for_status(response, "validate HB_SESSION")
-        return _extract_gamekeys(response.json())
+        payload = await self._get_json(
+            "/api/v1/user/order", action="validate HB_SESSION"
+        )
+        return _extract_gamekeys(payload)
 
     async def fetch_order(self, order_key: str) -> dict[str, object]:
-        response = await self._client.get(
-            f"/api/v1/order/{order_key}", params={"all_tpkds": "true"}
-        )
-        if response.status_code == 404:
-            raise OrderKeyError(f"Order key '{order_key}' was not found.")
-        _raise_for_status(response, f"fetch order '{order_key}'")
+        try:
+            payload = await self._get_json(
+                f"/api/v1/order/{order_key}",
+                action=f"fetch order '{order_key}'",
+                params={"all_tpkds": "true"},
+            )
+        except HumbleApiError as exc:
+            if exc.status_code == 404:
+                raise OrderKeyError(f"Order key '{order_key}' was not found.") from exc
+            raise
 
-        payload = response.json()
         if isinstance(payload, dict) and payload.get("_errors"):
             raise HumbleApiError(f"Humble API returned an error for '{order_key}'.")
         return payload
